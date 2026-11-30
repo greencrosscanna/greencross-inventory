@@ -1304,13 +1304,40 @@ const INV_CACHE_TTL = OPERATIONAL_CACHE_TTL;
 //  - preloadedRoomData: a pre-built room-data object (from buildRoomDataBatch_)
 // Both let the bundle builder fire all stores' requests in one round instead of
 // serially, cutting the cold-cache nightly build from ~18s to ~3s.
+// A package's size as a label ("1g", "2g", "0.5g"), from Dutchie's unitWeight; '' when it has none.
+function packageSizeLabel_(item) {
+  const w = Number(item && item.unitWeight);
+  if (!(w > 0)) return '';
+  const unit = String((item && item.unitWeightUnit) || 'g').trim().toLowerCase() || 'g';
+  return (Math.round(w * 100) / 100) + unit;
+}
+
+// Two different products that share one name but differ in size get the size appended, so they show
+// as separate rows ("Bomb Popz Cloud Bar | 1g" / "| 2g"). Every other row keeps its name untouched —
+// names key flags, hides, carts and the Product SKU Dict, so only the colliding rows may move.
+// Sales are matched to the split rows by SKU (see getVelocityMap), not by this name.
+function splitSameNameSizes_(rows) {
+  const byName = {};
+  rows.forEach(r => (byName[r.name] || (byName[r.name] = [])).push(r));
+  Object.keys(byName).forEach(name => {
+    const group = byName[name];
+    if (group.length < 2) return;
+    group.forEach(r => {
+      if (!r._size) return;
+      const esc = r._size.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp('[\\s|\\-]' + esc + '\\s*$', 'i').test(name)) return;   // name already says it
+      r.name = name + ' | ' + r._size;
+    });
+  });
+}
+
 function getInventory(params, preloadedInvResp, preloadedRoomData) {
   const store = params.store;
   if (!store || !isKnownStore(store)) return { error: 'Unknown store: ' + store };
 
   // Serve from GAS cache if fresh — skip when caller already has a fresh response.
   const scriptCache = CacheService.getScriptCache();
-  const cacheKey    = 'inv5_' + store;
+  const cacheKey    = 'inv6_' + store;   // v6: same-name products split by size
   const cached      = scriptCache.get(cacheKey);
   if (params.force !== '1' && !preloadedInvResp && cached) {
     try { return JSON.parse(cached); } catch(e) {}
@@ -1371,6 +1398,8 @@ function getInventory(params, preloadedInvResp, preloadedRoomData) {
 
   const cutoff90   = new Date(Date.now() - 90 * 86400000).toISOString();
   const productMap = {};
+  // One size per productId, fixed by the first package seen, so a product is never split from itself.
+  const pidSize    = {};
 
   for (const item of items) {
     const qty     = Number(item.quantityAvailable || 0);
@@ -1378,9 +1407,18 @@ function getInventory(params, preloadedInvResp, preloadedRoomData) {
     if (qty <= 0 && lastMod < cutoff90) continue;
 
     const name = (item.productName || 'Unknown').trim();
-    if (!productMap[name]) {
-      productMap[name] = {
+    // Rows are bucketed by name AND size, then same-named buckets of different sizes are relabeled
+    // below (see splitSameNameSizes_). Dutchie's productName is the ONLINE title, and the online menu
+    // deliberately gives the 1g and 2g of a product one title — merging them here added Tawny's 1g
+    // and 2g cloud bars into one row (bug 2026-11-30).
+    const pidKey = String(item.productId || '');
+    if (pidKey && !(pidKey in pidSize)) pidSize[pidKey] = packageSizeLabel_(item);
+    const size   = pidKey ? pidSize[pidKey] : packageSizeLabel_(item);
+    const bucket = name + '\u0000' + size;
+    if (!productMap[bucket]) {
+      productMap[bucket] = {
         name,
+        _size:        size,
         sku:          item.sku || '',
         category:     item.masterCategory || item.category || 'Other',
         brand:        item.brandName || '',
@@ -1399,7 +1437,7 @@ function getInventory(params, preloadedInvResp, preloadedRoomData) {
         img:          item.imageUrl || item.productImageUrl || item.photo || '',
       };
     }
-    const p = productMap[name];
+    const p = productMap[bucket];
     const itemPrice = Number(item.unitPrice || item.price || item.retailPrice || item.defaultUnitPrice || item.medPrice || item.recPrice || 0);
     if (itemPrice > 0) p.unitPrice = itemPrice;
     const recPrice = Number(item.recUnitPrice || 0);
@@ -1504,8 +1542,10 @@ function getInventory(params, preloadedInvResp, preloadedRoomData) {
     } catch(e) { /* non-fatal */ }
   }
 
+  splitSameNameSizes_(Object.values(productMap));
+
   const products = Object.values(productMap).map(p => {
-    const { _productId, ...rest } = p;
+    const { _productId, _size, ...rest } = p;
     return {
       ...rest,
       qty:           Math.round(p.qty           * 10) / 10,
@@ -3285,6 +3325,29 @@ function _syncChunk(props, fromDate, toDate, updateProp, productDict) {
 // local Vel Cache (which ran ~3 days stale). Returns the SAME shape as buildVelocityMap:
 // velMap[appStoreName][productName] = { qty7..qty90, vel7..vel90, brand, category, sku, hasSalesHistory }.
 // Falls back to the local build if the shared cache is empty/unreachable so DOH/reorder never break.
+// GX Core keeps sales per product_id; this map is keyed by name. When two products share a name
+// (Dutchie's online title — e.g. a 1g and 2g cloud bar), the second used to OVERWRITE the first, so
+// a product showed one size's sales. Now each keeps its own entry under "name ¦ sku" (matched to the
+// split inventory rows by SKU), and the plain name holds their SUM, flagged merged with no SKU so a
+// SKU lookup can never land on it.
+const VEL_MERGE_KEYS_ = ['qty7','qty14','qty21','qty28','qty30','qty90','vel7','vel14','vel21','vel28','vel30','vel90'];
+function addVelocityRow_(bucket, name, pid, entry) {
+  const cur = bucket[name];
+  if (!cur) { entry._pid = pid; bucket[name] = entry; return; }
+  if (!cur.merged && cur._pid === pid) return;          // same product listed twice: keep the first
+  if (cur.merged && cur._pids.indexOf(pid) >= 0) return;
+  if (!cur.merged) {
+    bucket[name + ' ¦ ' + (cur.sku || cur._pid)] = Object.assign({}, cur);
+    const sum = Object.assign({}, cur, { merged: true, sku: '', _pids: [cur._pid] });
+    bucket[name] = sum;
+  }
+  bucket[name]._pids.push(pid);
+  bucket[name + ' ¦ ' + (entry.sku || pid)] = entry;
+  const sum = bucket[name];
+  VEL_MERGE_KEYS_.forEach(k => { sum[k] = Math.round(((Number(sum[k]) || 0) + (Number(entry[k]) || 0)) * 100) / 100; });
+  if (entry.hasSalesHistory) sum.hasSalesHistory = true;
+}
+
 function getVelocityMap() {
   // GX store_id (slug, e.g. 'bend','portland-rd') → app store name (dutchie_name, == our STORES entries)
   const slugToName = {};
@@ -3304,12 +3367,13 @@ function getVelocityMap() {
       if (!store) continue;
       const name = String(r.product_name || '').trim();
       if (!name || name === 'Unknown') continue;
-      (velMap[store] || (velMap[store] = {}))[name] = {
+      addVelocityRow_(velMap[store] || (velMap[store] = {}), name, String(r.product_id || ''), {
         qty7: r.qty7 || 0, qty14: r.qty14 || 0, qty21: r.qty21 || 0, qty28: r.qty28 || 0, qty30: r.qty30 || 0, qty90: r.qty90 || 0,
         vel7: r.vel7 || 0, vel14: r.vel14 || 0, vel21: r.vel21 || 0, vel28: r.vel28 || 0, vel30: r.vel30 || 0, vel90: r.vel90 || 0,
         brand: String(r.brand || ''), category: String(r.category || ''), sku: String(r.sku || ''), hasSalesHistory: !!r.hasSalesHistory,
-      };
+      });
     }
+    for (const s of Object.keys(velMap)) for (const k of Object.keys(velMap[s])) { delete velMap[s][k]._pid; delete velMap[s][k]._pids; }
   } catch (e) { _logGasError('getVelocityMap/getVelocity', e.message); }
 
   // Total-failure fallback only: if the shared cache gave us nothing, use the local build so DOH/reorder
@@ -3610,7 +3674,7 @@ function velGapCheck(params) {
 
 function clearRoomCache() {
   const sc = CacheService.getScriptCache();
-  const keys = STORES.map(s => 'roomdata4_' + s).concat(STORES.map(s => 'inv5_' + s));
+  const keys = STORES.map(s => 'roomdata4_' + s).concat(STORES.map(s => 'inv6_' + s));
   sc.removeAll(keys);
   return { ok: true, message: 'Room and inventory caches cleared for all stores.' };
 }
@@ -4196,7 +4260,7 @@ function getVelocityEndpoint(params) {
   // freshness signal (the frontend reads velSource to label the indicator).
   const lastSynced = PropertiesService.getScriptProperties().getProperty('velSyncDate') || null;
   const cache = CacheService.getScriptCache();
-  const cacheKey = 'velmap_v4'; // bumped: drop cached maps that had numeric SKUs before stringify fix
+  const cacheKey = 'velmap_v5'; // v5: same-name products kept apart (addVelocityRow_)
   const cached = params.force === '1' ? null : _readChunkedJsonCache(cache, cacheKey);
   let payload = cached && cached.lastSynced === lastSynced ? cached : null;
 
@@ -4206,7 +4270,7 @@ function getVelocityEndpoint(params) {
     // Attach snapshot-sourced SKUs to velocity entries
     for (const store of Object.keys(velMap)) {
       for (const name of Object.keys(velMap[store])) {
-        if (!velMap[store][name].sku && nameToSku[name]) {
+        if (!velMap[store][name].sku && !velMap[store][name].merged && nameToSku[name]) {
           velMap[store][name].sku = nameToSku[name];
         }
       }
