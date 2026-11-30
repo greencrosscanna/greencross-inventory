@@ -4906,6 +4906,7 @@ function velocityEntryForProduct(p, storeName, velMap) {
   const skuDigits = sku.replace(/[^0-9]/g, '');
   if (sku) {
     const bySku = Object.values(storeVel).find(v => {
+      if (v && v.merged) return false;   // a same-name SUM (e.g. 1g + 2g) never stands in for one size
       const vSku = String(v.sku || '').trim();
       const vDigits = vSku.replace(/[^0-9]/g, '');
       if (!vSku) return false;
@@ -9123,7 +9124,7 @@ function scanNameSelect(name, scannedCode) {
 // The running app version — the app identifying ITSELF (bump on each release). Release-notes DATA
 // now lives in GX Core; this constant is just the version number. Also the source for bug-report
 // appVer and the deploy_version record. Keep in sync with the release you ship.
-const APP_VERSION = 'v3.084';
+const APP_VERSION = 'v3.085';
 const GXCORE_EXEC_URL = 'https://script.google.com/macros/s/AKfycbx9mjeCBbDpxNYaqBv2hyZaO1hpbGG6PZM9AebFdwl0UwkdtRCGSWrH-8ohEtdF1K_6/exec';
 let CHANGELOG_DATA = [];   // [{ v, date, items:[] }], newest first — filled by loadChangelog()
 // Shared, retry-aware GX Core client (window.GXClient from gx-client.js, loaded in <head>). It routes GX
