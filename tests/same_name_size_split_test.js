@@ -102,6 +102,8 @@ check('getInventory calls splitSameNameSizes_', /splitSameNameSizes_\(Object\.va
 check('getInventory strips _size from the payload', /const \{ _productId, _size, \.\.\.rest \} = p;/.test(inv));
 check('getVelocityMap goes through addVelocityRow_', /addVelocityRow_\(velMap\[store\]/.test(lift(gs, 'function getVelocityMap(')));
 check('the SKU backfill never gives a merged SUM a SKU', /!velMap\[store\]\[name\]\.merged && nameToSku\[name\]/.test(gs));
+check('the page compares SKUs with leading zeros stripped (Sheets drops them: 07056077 → 7056077)',
+  (lift(html, 'function velocityEntryForProduct(').match(/\.replace\(\/\^0\+\/, ''\)/g) || []).length >= 2);
 check('the page skips merged entries in its SKU lookup', /if \(v && v\.merged\) return false;/.test(lift(html, 'function velocityEntryForProduct(')));
 
 console.log(fails ? '\n' + fails + ' FAILED' : '\nall passed');
