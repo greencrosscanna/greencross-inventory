@@ -38,6 +38,20 @@ sales of retired products it can't name any other way. Don't rename or move that
 those sales would silently drop out of every app's name-matched counts (Inventory's FATTY supply card
 undercounted by ~40 a week before this existed).
 
+## Past days from gx-api — a switch, shipped OFF (2026-12-09)
+
+- Every settled daily-sales read (COGS and net sales, which feed the margin figures) goes through
+  **`settledSalesRows_`** in `dutchie_proxy.gs`. Never call `GXCore.getSalesDaily` anywhere else;
+  `tests/gx_api_settled_test.js` fails if one appears. Script Property **`SALES_DATA_SOURCE`**:
+  unset/`sheets` = GX Core's Sheets cache; `api` = gx-api (hub `api/`). Same name and rules as Sales'
+  and Leaderboard's, but this script's own property.
+- **The fallback is the point.** gx-api's answer is used only when it is a 200, ok, and has exactly one
+  row for every day asked, each naming the store asked about. Anything else — or no
+  `GX_DEPLOY_SECRET` on this script, or a store the live registry cannot pin to a `store_id` — sends
+  that call to GX Core. Never a short month.
+- Flip: `?action=datasource&set=api|sheets&secret=<GX_DEPLOY_SECRET>` (no `set` reads; unset secret
+  answers `GX_DEPLOY_SECRET is not set on this script`). No deploy; `sheets` is the rollback.
+
 **Shared files** (`deploy.sh`, `serve.py`, `gx-preflight.sh`, `.claude/gx-brain-notes.sh`) come from
 **gx-theme** via `./gx-sync.sh`, filled from `.gx_app`. Edit them **there**, not here, then re-sync — a
 local edit is overwritten on the next sync. This CLAUDE.md is intentionally **not** synced.
