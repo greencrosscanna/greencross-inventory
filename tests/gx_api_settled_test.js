@@ -41,7 +41,7 @@ const FROM = '2026-11-01', TO = '2026-11-03';
 const DAYS = ['2026-11-01', '2026-11-02', '2026-11-03'];
 const CORE_ROWS = [{ date: FROM, store: 'river-rd', net: 1, cogs: 1 }];
 
-let props, fetches, coreCalls, respond, storesThrow;
+let props, fetches, coreCalls, respond, storesThrow, cache, cacheThrows;
 function apiRows(id, days) { return days.map((d) => ({ date: d, store: id, net: 100, cogs: 40 })); }
 function resp(code, body) { return { getResponseCode: () => code, getContentText: () => (typeof body === 'string' ? body : JSON.stringify(body)) }; }
 function storeOf(url) { return decodeURIComponent(/[?&]store=([^&]*)/.exec(url)[1]); }
@@ -49,9 +49,13 @@ function storeOf(url) { return decodeURIComponent(/[?&]store=([^&]*)/.exec(url)[
 function build(source) {
   props = { GX_DEPLOY_SECRET: SECRET };
   if (source !== undefined) props.SALES_DATA_SOURCE = source;
-  fetches = []; coreCalls = []; storesThrow = false;
+  fetches = []; coreCalls = []; storesThrow = false; cache = {}; cacheThrows = false;
   respond = (url) => resp(200, { ok: true, rows: apiRows(storeOf(url), DAYS) });
   const stubs = {
+    CacheService: { getScriptCache: () => ({
+      get: (k) => { if (cacheThrows) throw new Error('cache down'); return Object.prototype.hasOwnProperty.call(cache, k) ? cache[k] : null; },
+      put: (k, v) => { if (cacheThrows) throw new Error('cache down'); cache[k] = v; },
+    }) },
     GXCore: {
       getStores: () => { if (storesThrow) throw new Error('registry down'); return REGISTRY; },
       getSalesDaily: (s, f, t) => { coreCalls.push([s, f, t]); return CORE_ROWS; },
@@ -180,7 +184,7 @@ console.log('\n5. the datasource route');
   eq('no secret → refused', call({}).ok, false);
   eq('wrong secret → refused', call({ secret: 'nope', set: 'api' }).ok, false);
   check('…and nothing written', !('SALES_DATA_SOURCE' in props));
-  eq('read with no set', call({ secret: SECRET }), { ok: true, app: 'inventory', now: 'sheets' });
+  eq('read with no set (nothing read yet: last is null)', call({ secret: SECRET }), { ok: true, app: 'inventory', now: 'sheets', last: null });
   eq('set=api', call({ secret: SECRET, set: 'api' }), { ok: true, app: 'inventory', was: 'sheets', now: 'api' });
   eq('property written', props.SALES_DATA_SOURCE, 'api');
   ['constructor', '__proto__', 'toString', 'live'].forEach((bad) => eq('refuses ' + bad, call({ secret: SECRET, set: bad }).ok, false));
@@ -192,6 +196,48 @@ console.log('\n5. the datasource route');
   const r = B.dataSourceRoute_({ secret: '', set: 'api' });
   eq('no GX_DEPLOY_SECRET on the script → a clear error, not a silent pass', r, { ok: false, error: 'GX_DEPLOY_SECRET is not set on this script' });
   check('…and nothing written', !('SALES_DATA_SOURCE' in props));
+}
+
+// ── 6 ────────────────────────────────────────────────────────────────────────────────────────────
+// With gx-api and the Sheets cache penny-identical, the NUMBERS cannot say which one answered, so a
+// fallback that became permanent would be invisible. The route reports the last read's source.
+console.log('\n6. the route says which source answered the last read, and why not the api');
+{
+  const lastOf = (A) => A.dataSourceRoute_({ secret: SECRET }).last;
+  let A = build('api');
+  A.settledSalesRows_('River Rd', FROM, TO);
+  let l = lastOf(A);
+  eq('clean api read → gx-api, no reason', [l && l.source, l && l.why, l && l.store, l && l.from, l && l.to], ['gx-api', '', 'River Rd', FROM, TO]);
+  check('stamped with an instant', !!(l && /^\d{4}-\d{2}-\d{2}T/.test(l.at)));
+
+  A = build('api');
+  respond = (u) => resp(200, { ok: true, rows: apiRows(storeOf(u), DAYS.slice(0, 2)) });
+  A.settledSalesRows_('River Rd', FROM, TO);
+  l = lastOf(A);
+  eq('short api answer → gxcore, with the reason', [l && l.source, l && l.why], ['gxcore', 'short: 2 of 3 days']);
+
+  A = build('api');
+  delete props.GX_DEPLOY_SECRET;
+  A.settledSalesRows_('River Rd', FROM, TO);
+  props.GX_DEPLOY_SECRET = SECRET;
+  l = lastOf(A);
+  eq('no secret → gxcore, says so', [l && l.source, l && l.why], ['gxcore', 'no GX_DEPLOY_SECRET']);
+
+  A = build('api');
+  respond = () => { throw new Error('Address unavailable'); };
+  A.settledSalesRows_('River Rd', FROM, TO);
+  l = lastOf(A);
+  eq('thrown fetch → gxcore, fetch failed', [l && l.source, l && l.why], ['gxcore', 'fetch failed']);
+
+  A = build('sheets');
+  A.settledSalesRows_('River Rd', FROM, TO);
+  l = lastOf(A);
+  eq('switch off → gxcore, switch off', [l && l.source, l && l.why], ['gxcore', 'switch off']);
+
+  A = build('api');
+  cacheThrows = true;
+  eq('a cache failure never fails the read', A.settledSalesRows_('River Rd', FROM, TO), apiRows('river-rd', DAYS));
+  eq('…and the route still answers, last null', A.dataSourceRoute_({ secret: SECRET }).last, null);
 }
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

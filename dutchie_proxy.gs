@@ -6053,15 +6053,19 @@ function settledStoreId_(store) {
   return _settledStoreIdMemo_[String(store || '').trim()] || '';
 }
 
-/** gx-api's rows for ONE store, or null on ANY doubt. */
+/** Why the most recent apiSalesDaily_ call returned null ('' when it answered). */
+let _settledApiWhy_ = '';
+
+/** gx-api's rows for ONE store, or null on ANY doubt (the reason left in _settledApiWhy_). */
 function apiSalesDaily_(store, from, to) {
-  if (!store) return null;                                   // all-stores: no completeness check here
+  _settledApiWhy_ = '';
+  if (!store) { _settledApiWhy_ = 'all stores'; return null; }   // no completeness check here
   const days = datesInclusive_(from, to);
-  if (!days.length || days.length > GX_API_MAX_RANGE_DAYS_) return null;
+  if (!days.length || days.length > GX_API_MAX_RANGE_DAYS_) { _settledApiWhy_ = 'bad range'; return null; }
   const id = settledStoreId_(store);
-  if (!id) return null;                                      // cannot pin it to one store_id
+  if (!id) { _settledApiWhy_ = 'unknown store'; return null; }   // cannot pin it to one store_id
   const secret = PropertiesService.getScriptProperties().getProperty('GX_DEPLOY_SECRET');
-  if (!secret) return null;
+  if (!secret) { _settledApiWhy_ = 'no GX_DEPLOY_SECRET'; return null; }
 
   const url = GX_API_ + '/v1/sales/daily?store=' + encodeURIComponent(id)
     + '&from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to);
@@ -6070,10 +6074,11 @@ function apiSalesDaily_(store, from, to) {
     resp = UrlFetchApp.fetch(url, { headers: { 'x-gx-secret': secret }, muteHttpExceptions: true });   // never in the URL
   } catch (e) {
     Logger.log('[settled] gx-api fetch failed, using GX Core: ' + scrubSecrets_((e && e.message) || e));
+    _settledApiWhy_ = 'fetch failed';
     return null;
   }
   const why = apiStoreRowsProblem_(resp, id, days);
-  if (why) { Logger.log('[settled] gx-api ' + id + ' ' + from + '..' + to + ': ' + why + ' — using GX Core'); return null; }
+  if (why) { Logger.log('[settled] gx-api ' + id + ' ' + from + '..' + to + ': ' + why + ' — using GX Core'); _settledApiWhy_ = why; return null; }
   return JSON.parse(resp.getContentText()).rows;
 }
 
@@ -6101,14 +6106,36 @@ function apiStoreRowsProblem_(resp, id, days) {
   return '';
 }
 
+/** Which source answered the most recent settled read, kept 6 h so the datasource route can say
+ *  whether the switch is actually biting. With the api and the Sheets cache penny-identical, the
+ *  NUMBERS cannot tell you; this is the only way to see a fallback that has become permanent.
+ *  Best effort: a cache failure must never fail the read it describes. */
+const SETTLED_LAST_KEY_ = 'gx_settled_last_v1';
+function recordSettledSource_(source, store, from, to, why) {
+  try {
+    CacheService.getScriptCache().put(SETTLED_LAST_KEY_, JSON.stringify({
+      source: source, store: String(store || ''), from: from, to: to, why: why || '',
+      at: new Date().toISOString(),   // an instant, not a calendar day: UTC is right here
+    }), 21600);
+  } catch (e) { /* best effort */ }
+}
+function lastSettledSource_() {
+  try { return JSON.parse(CacheService.getScriptCache().get(SETTLED_LAST_KEY_) || 'null'); }
+  catch (e) { return null; }
+}
+
 /** Settled daily sales rows for one store, GXCore.getSalesDaily's shape. */
 function settledSalesRows_(store, from, to) {
+  let why = 'switch off';
   if (salesDataSource_() === 'api') {
     let rows = null;
-    try { rows = apiSalesDaily_(store, from, to); } catch (e) { rows = null; }
-    if (rows) return rows;
+    try { rows = apiSalesDaily_(store, from, to); why = _settledApiWhy_; }
+    catch (e) { rows = null; why = 'threw'; }
+    if (rows) { recordSettledSource_('gx-api', store, from, to, ''); return rows; }
   }
-  return coreSalesDaily_(store, from, to);
+  const core = coreSalesDaily_(store, from, to);
+  recordSettledSource_('gxcore', store, from, to, why);
+  return core;
 }
 
 /** ?action=datasource — DEPLOY-SECRET gated. No `set` reads it; set=api|sheets flips it, no deploy.
@@ -6127,7 +6154,7 @@ function dataSourceRoute_(params) {
     props.setProperty(SALES_DATA_SOURCE_PROP_, want);
     return { ok: true, app: 'inventory', was: was, now: salesDataSource_() };
   }
-  return { ok: true, app: 'inventory', now: was };
+  return { ok: true, app: 'inventory', now: was, last: lastSettledSource_() };
 }
 /* gx-settled:end */
 
