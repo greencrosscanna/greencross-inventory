@@ -4886,6 +4886,15 @@ function inventoryDoseMg(name) {
   const m = /(\d+(?:\.\d+)?)\s*mg\b/i.exec(String(name || ''));
   return m ? Number(m[1]) : null;
 }
+// Loose-name SKU borrow: only from products whose dose matches. If the name has a dose, an undosed or
+// different-dose candidate is not the same product. Returns '' when no candidate (or more than one SKU) fits.
+function normSkuForDose_(cands, name) {
+  if (!cands || !cands.length) return '';
+  const want = inventoryDoseMg(name);
+  const fit = cands.filter(c => want == null ? true : inventoryDoseMg(c.name) === want);
+  const skus = [...new Set(fit.map(c => String(c.sku)))];
+  return skus.length === 1 ? skus[0] : '';
+}
 function sameDoseOrUnknown(a, b) {
   const x = inventoryDoseMg(a), y = inventoryDoseMg(b);
   return x == null || y == null || x === y;
@@ -5260,7 +5269,11 @@ async function loadInventoryData() {
     for (const p of allProducts) {
       if (p.sku && p.name) {
         nameToSku[p.name] = p.sku;
-        nameToSkuNorm[inventoryNormBrandKey(p.name, p.brand)] = p.sku;
+        // Keep every product per loose key: the key drops the dose, so "Cream Soda Indica Magic Drops | 250mg"
+        // and "| 1000MG" share one. Borrowing the wrong one's SKU nested the 250mg OOS rows under the 1000mg
+        // line, and the group header took the 250mg name (Tawny's bug, 2026-12-14).
+        const nk = inventoryNormBrandKey(p.name, p.brand);
+        (nameToSkuNorm[nk] || (nameToSkuNorm[nk] = [])).push({ name: p.name, sku: p.sku });
       }
     }
     for (const store of targetStores) {
@@ -5285,7 +5298,7 @@ async function loadInventoryData() {
         allProducts.push({
           name,
           // Best-effort SKU: exact name → normalized name → velocity record → none
-          sku:       nameToSku[name] || nameToSkuNorm[inventoryNormBrandKey(name, vel.brand)] || vel.sku || '',
+          sku:       nameToSku[name] || normSkuForDose_(nameToSkuNorm[inventoryNormBrandKey(name, vel.brand)], name) || vel.sku || '',
           category:  vel.category || 'Other',
           brand:     vel.brand    || '',
           vendor:    '',
@@ -9127,7 +9140,7 @@ function scanNameSelect(name, scannedCode) {
 // The running app version — the app identifying ITSELF (bump on each release). Release-notes DATA
 // now lives in GX Core; this constant is just the version number. Also the source for bug-report
 // appVer and the deploy_version record. Keep in sync with the release you ship.
-const APP_VERSION = 'v3.088';
+const APP_VERSION = 'v3.089';
 const GXCORE_EXEC_URL = 'https://script.google.com/macros/s/AKfycbx9mjeCBbDpxNYaqBv2hyZaO1hpbGG6PZM9AebFdwl0UwkdtRCGSWrH-8ohEtdF1K_6/exec';
 let CHANGELOG_DATA = [];   // [{ v, date, items:[] }], newest first — filled by loadChangelog()
 // Shared, retry-aware GX Core client (window.GXClient from gx-client.js, loaded in <head>). It routes GX
